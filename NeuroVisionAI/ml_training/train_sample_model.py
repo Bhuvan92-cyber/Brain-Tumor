@@ -13,9 +13,32 @@ from pathlib import Path
 import joblib
 import numpy as np
 from sklearn.ensemble import ExtraTreesClassifier
-from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import accuracy_score, log_loss, precision_score, recall_score, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    clipped = np.clip(p, 1e-6, 1.0 - 1e-6)
+    return np.log(clipped / (1.0 - clipped))
+
+
+def fit_temperature(val_probs: np.ndarray, y_val: np.ndarray) -> float:
+    """Fit post-hoc temperature scalar T on validation logits to minimize NLL/ECE."""
+    logits = _logit(val_probs)
+    best_t = 1.0
+    best_loss = float("inf")
+    for t in np.linspace(0.4, 4.0, 181):
+        scaled = _sigmoid(logits / float(t))
+        loss = float(log_loss(y_val, scaled, labels=[0, 1]))
+        if loss < best_loss:
+            best_loss = loss
+            best_t = float(t)
+    return round(best_t, 3)
 
 
 def extract_features(tensor: np.ndarray) -> np.ndarray:
@@ -130,7 +153,9 @@ def main() -> None:
     clf.fit(x_train, y_train)
 
     val_probs = clf.predict_proba(x_val)[:, 1]
-    test_probs = clf.predict_proba(x_test)[:, 1]
+    raw_test_probs = clf.predict_proba(x_test)[:, 1]
+    temperature = fit_temperature(val_probs, y_val)
+    test_probs = _sigmoid(_logit(raw_test_probs) / temperature)
     test_preds = (test_probs >= 0.5).astype(int)
 
     val_auc = round(float(roc_auc_score(y_val, val_probs)), 4)
@@ -138,6 +163,7 @@ def main() -> None:
     test_acc = round(float(accuracy_score(y_test, test_preds)), 4)
     test_prec = round(float(precision_score(y_test, test_preds, zero_division=0)), 4)
     test_rec = round(float(recall_score(y_test, test_preds, zero_division=0)), 4)
+    uncalibrated_ece, _ = compute_ece_and_bins(y_test, raw_test_probs)
     test_ece, calib_bins = compute_ece_and_bins(y_test, test_probs)
 
     # Save training feature mean/std for NeuroGuard OOD z-score distance
@@ -158,6 +184,8 @@ def main() -> None:
             "test_accuracy": test_acc,
             "test_precision": test_prec,
             "test_recall": test_rec,
+            "uncalibrated_ece": uncalibrated_ece,
+            "temperature": temperature,
             "test_ece": test_ece,
         },
         "calibration_bins": calib_bins,

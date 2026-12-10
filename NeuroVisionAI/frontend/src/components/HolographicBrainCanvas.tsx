@@ -9,6 +9,12 @@ interface HolographicBrainCanvasProps {
   tumorXPct: number | null;
   tumorYPct: number | null;
   tumorAreaPct: number | null;
+  uncertaintyHaloScale: number;
+  uncertaintyScore: number | null;
+  peelLevel: number; // 0 (full cortex) -> 100 (outer cortex & structures peeled away)
+  clipEnabled: boolean;
+  clipAxis: 'x' | 'y' | 'z';
+  clipOffset: number; // -1.2 to 1.2
   previewUrl: string | null;
   zoom: number;
   isFullscreen?: boolean;
@@ -33,7 +39,6 @@ const LABEL_META: Record<string, { name: string; color: string; offset: [number,
   brainstem: { name: 'Pons & Brainstem', color: '#334155', offset: [100, 48] },
 };
 
-/** Domain-warped cerebral hemisphere with realistic gyri/sulci folds. */
 function createDetailedHemisphere(side: -1 | 1): THREE.BufferGeometry {
   const geo = new THREE.SphereGeometry(0.84, 96, 72);
   const pos = geo.attributes.position;
@@ -54,7 +59,6 @@ function createDetailedHemisphere(side: -1 | 1): THREE.BufferGeometry {
       x *= 1.0 - (z - 0.2) * 0.20;
     }
 
-    // Temporal lobe inferior-lateral bulge
     if (y < 0.05 && z > -0.35 && z < 0.55 && Math.abs(x) > 0.25) {
       const tempW =
         Math.exp(-Math.pow((z - 0.1) / 0.36, 2)) *
@@ -67,7 +71,6 @@ function createDetailedHemisphere(side: -1 | 1): THREE.BufferGeometry {
       y = -0.35 + (y + 0.35) * 0.32;
     }
 
-    // Domain-warped cortical gyri & sulci
     const warpX = x + Math.sin(z * 4.5 + y * 3.5) * 0.14;
     const warpZ = z + Math.cos(x * 4.5 - y * 4.0) * 0.14;
     const gyri =
@@ -117,25 +120,22 @@ function createCerebellum(side: -1 | 1): THREE.BufferGeometry {
   return geo;
 }
 
-/** Real C-shaped Corpus Callosum arch (rostrum -> genu -> body -> splenium). */
 function createCorpusCallosumMesh(mat: THREE.Material): THREE.Mesh {
   const curve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0.06, 0.36),  // rostrum
-    new THREE.Vector3(0, 0.20, 0.44),  // genu
-    new THREE.Vector3(0, 0.34, 0.20),  // anterior body
-    new THREE.Vector3(0, 0.34, -0.10), // posterior body
-    new THREE.Vector3(0, 0.22, -0.36), // splenium
+    new THREE.Vector3(0, 0.06, 0.36),
+    new THREE.Vector3(0, 0.20, 0.44),
+    new THREE.Vector3(0, 0.34, 0.20),
+    new THREE.Vector3(0, 0.34, -0.10),
+    new THREE.Vector3(0, 0.22, -0.36),
   ]);
   const geo = new THREE.TubeGeometry(curve, 36, 0.075, 16, false);
   geo.scale(1.35, 0.85, 1.0);
   return new THREE.Mesh(geo, mat);
 }
 
-/** Real bilateral curved Hippocampus + Thalamus nuclei. */
 function createHippocampusAndThalamusGroup(mat: THREE.Material): THREE.Group {
   const group = new THREE.Group();
   ([-1, 1] as const).forEach((side) => {
-    // Curved C-shaped hippocampal formation
     const hipCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(side * 0.32, -0.22, 0.20),
       new THREE.Vector3(side * 0.36, -0.14, 0.02),
@@ -144,7 +144,6 @@ function createHippocampusAndThalamusGroup(mat: THREE.Material): THREE.Group {
     ]);
     group.add(new THREE.Mesh(new THREE.TubeGeometry(hipCurve, 28, 0.048, 12, false), mat));
 
-    // Thalamus ovoid
     const thal = new THREE.Mesh(new THREE.SphereGeometry(0.12, 24, 18), mat);
     thal.position.set(side * 0.14, 0.04, -0.02);
     thal.scale.set(0.85, 0.80, 1.35);
@@ -153,7 +152,6 @@ function createHippocampusAndThalamusGroup(mat: THREE.Material): THREE.Group {
   return group;
 }
 
-/** Real Hypothalamus funnel + Pituitary stalk (infundibulum). */
 function createHypothalamusGroup(mat: THREE.Material): THREE.Group {
   const group = new THREE.Group();
   const points = [
@@ -170,7 +168,6 @@ function createHypothalamusGroup(mat: THREE.Material): THREE.Group {
   return group;
 }
 
-/** Real bilobed Pituitary Gland + Infundibular stalk. */
 function createPituitaryGroup(mat: THREE.Material): THREE.Group {
   const group = new THREE.Group();
   const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.018, 0.14, 12), mat);
@@ -185,13 +182,12 @@ function createPituitaryGroup(mat: THREE.Material): THREE.Group {
   return group;
 }
 
-/** Real Midbrain + Pons bulge + Medulla Brainstem profile. */
 function createBrainstemMesh(mat: THREE.Material): THREE.Mesh {
   const profile = [
-    new THREE.Vector2(0.06, -0.46), // inferior medulla
-    new THREE.Vector2(0.085, -0.26), // upper medulla
-    new THREE.Vector2(0.165, -0.06), // anterior pontine bulge (pons)
-    new THREE.Vector2(0.12, 0.14),   // midbrain
+    new THREE.Vector2(0.06, -0.46),
+    new THREE.Vector2(0.085, -0.26),
+    new THREE.Vector2(0.165, -0.06),
+    new THREE.Vector2(0.12, 0.14),
     new THREE.Vector2(0.08, 0.22),
   ];
   const geo = new THREE.LatheGeometry(profile, 28);
@@ -201,7 +197,7 @@ function createBrainstemMesh(mat: THREE.Material): THREE.Mesh {
   return mesh;
 }
 
-function createLobulatedTumorGroup(): THREE.Group {
+function createLobulatedTumorGroup(): { group: THREE.Group; haloMesh: THREE.Mesh } {
   const group = new THREE.Group();
   const tumorMat = new THREE.MeshPhysicalMaterial({
     color: 0xe11d48,
@@ -222,17 +218,21 @@ function createLobulatedTumorGroup(): THREE.Group {
   offsets.forEach(([ox, oy, oz, r]) => {
     const m = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 16), tumorMat);
     m.position.set(ox, oy, oz);
+    m.renderOrder = 1; // 1 = Tumor Core
     group.add(m);
   });
 
+  // Translucent Spatial Uncertainty / Edema Halo
   const haloMat = new THREE.MeshBasicMaterial({
     color: 0xf59e0b,
     transparent: true,
-    opacity: 0.14,
+    opacity: 0.20,
     depthWrite: false,
   });
-  group.add(new THREE.Mesh(new THREE.SphereGeometry(0.22, 24, 18), haloMat));
-  return group;
+  const haloMesh = new THREE.Mesh(new THREE.SphereGeometry(0.18, 24, 18), haloMat);
+  haloMesh.renderOrder = 2; // 2 = Uncertainty / Edema Halo
+  group.add(haloMesh);
+  return { group, haloMesh };
 }
 
 export function HolographicBrainCanvas({
@@ -243,16 +243,28 @@ export function HolographicBrainCanvas({
   tumorXPct,
   tumorYPct,
   tumorAreaPct,
+  uncertaintyHaloScale,
+  uncertaintyScore,
+  peelLevel,
+  clipEnabled,
+  clipAxis,
+  clipOffset,
   previewUrl,
   zoom,
   isFullscreen = false,
 }: HolographicBrainCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const brainShellGroupRef = useRef<THREE.Group | null>(null);
+  const cortexMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
+  const amberMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
+  const slateMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
   const tumorGroupRef = useRef<THREE.Group | null>(null);
+  const haloMeshRef = useRef<THREE.Mesh | null>(null);
   const slicePlaneRef = useRef<THREE.Mesh | null>(null);
+  const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(-1, 0, 0), 1.5));
   const structureObjsRef = useRef<Record<string, THREE.Object3D>>({});
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const recomputeLabelsRef = useRef<() => void>(() => {});
   const [labels, setLabels] = useState<LabelProjection[]>([]);
 
@@ -271,8 +283,10 @@ export function HolographicBrainCanvas({
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.localClippingEnabled = true;
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    rendererRef.current = renderer;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
@@ -285,8 +299,10 @@ export function HolographicBrainCanvas({
     scene.add(rimLight);
 
     const rootGroup = new THREE.Group();
-    rootGroup.rotation.set(0.32, -0.22, 0); // Natural front-superior 3D angle matching left-right axial orientation
+    rootGroup.rotation.set(0.32, -0.22, 0);
     scene.add(rootGroup);
+
+    const clipPlane = clipPlaneRef.current;
 
     const shellGroup = new THREE.Group();
     const cortexMat = new THREE.MeshPhysicalMaterial({
@@ -297,20 +313,27 @@ export function HolographicBrainCanvas({
       metalness: 0.04,
       clearcoat: 0.45,
       depthWrite: false,
+      side: THREE.DoubleSide,
+      clippingPlanes: [clipPlane],
     });
+    cortexMatRef.current = cortexMat;
 
     ([-1, 1] as const).forEach((side) => {
-      shellGroup.add(new THREE.Mesh(createDetailedHemisphere(side), cortexMat));
-      shellGroup.add(new THREE.Mesh(createCerebellum(side), cortexMat));
+      const hemi = new THREE.Mesh(createDetailedHemisphere(side), cortexMat);
+      hemi.renderOrder = 4;
+      const cereb = new THREE.Mesh(createCerebellum(side), cortexMat);
+      cereb.renderOrder = 4;
+      shellGroup.add(hemi);
+      shellGroup.add(cereb);
     });
     rootGroup.add(shellGroup);
     brainShellGroupRef.current = shellGroup;
 
-    const tumorGroup = createLobulatedTumorGroup();
+    const { group: tumorGroup, haloMesh } = createLobulatedTumorGroup();
     rootGroup.add(tumorGroup);
     tumorGroupRef.current = tumorGroup;
+    haloMeshRef.current = haloMesh;
 
-    // Embedded axial MRI slice plane inside the 3D brain so each case shows its real scan
     const sliceGeo = new THREE.PlaneGeometry(1.48, 1.85);
     sliceGeo.rotateX(-Math.PI / 2);
     const sliceMat = new THREE.MeshBasicMaterial({
@@ -332,7 +355,10 @@ export function HolographicBrainCanvas({
       transparent: true,
       opacity: 0.65,
       roughness: 0.35,
+      clippingPlanes: [clipPlane],
     });
+    amberMatRef.current = amberMat;
+
     const slateMat = new THREE.MeshPhysicalMaterial({
       color: 0x64748b,
       emissive: 0x334155,
@@ -340,7 +366,9 @@ export function HolographicBrainCanvas({
       transparent: true,
       opacity: 0.68,
       roughness: 0.35,
+      clippingPlanes: [clipPlane],
     });
+    slateMatRef.current = slateMat;
 
     const structObjs: Record<string, THREE.Object3D> = {
       corpus_callosum: createCorpusCallosumMesh(slateMat),
@@ -349,7 +377,14 @@ export function HolographicBrainCanvas({
       temporal_gyrus: createPituitaryGroup(amberMat),
       brainstem: createBrainstemMesh(slateMat),
     };
-    Object.values(structObjs).forEach((obj) => rootGroup.add(obj));
+    Object.values(structObjs).forEach((obj) => {
+      obj.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.renderOrder = 3;
+        }
+      });
+      rootGroup.add(obj);
+    });
     structureObjsRef.current = structObjs;
 
     const tmpVec = new THREE.Vector3();
@@ -460,9 +495,36 @@ export function HolographicBrainCanvas({
   }, []);
 
   useEffect(() => {
-    if (brainShellGroupRef.current) {
-      brainShellGroupRef.current.visible = showBrainShell;
+    // Layer Peeling: 0-60% peels outer cortex; 60-100% peels internal structures
+    const cortexOpacity = Math.max(0.0, 0.30 * (1.0 - Math.min(1.0, peelLevel / 60)));
+    const structOpacity =
+      peelLevel <= 50 ? 0.65 : Math.max(0.08, 0.65 * (1.0 - (peelLevel - 50) / 55));
+
+    if (cortexMatRef.current) {
+      cortexMatRef.current.opacity = cortexOpacity;
     }
+    if (amberMatRef.current) {
+      amberMatRef.current.opacity = structOpacity;
+    }
+    if (slateMatRef.current) {
+      slateMatRef.current.opacity = structOpacity;
+    }
+    if (brainShellGroupRef.current) {
+      brainShellGroupRef.current.visible = showBrainShell && cortexOpacity > 0.01;
+    }
+
+    // Clipping plane update
+    const cp = clipPlaneRef.current;
+    if (!clipEnabled) {
+      cp.normal.set(0, 0, 1);
+      cp.constant = 5.0; // Effectively disabled
+    } else {
+      if (clipAxis === 'x') cp.normal.set(-1, 0, 0);
+      else if (clipAxis === 'y') cp.normal.set(0, -1, 0);
+      else cp.normal.set(0, 0, -1);
+      cp.constant = clipOffset;
+    }
+
     if (tumorGroupRef.current) {
       tumorGroupRef.current.visible = showTumor;
       const areaScale =
@@ -478,6 +540,14 @@ export function HolographicBrainCanvas({
         tumorGroupRef.current.position.set(0.0, 0.06, 0.06);
       }
     }
+
+    // Uncertainty Halo scale & opacity modulated by uncertaintyScore
+    if (haloMeshRef.current) {
+      haloMeshRef.current.scale.setScalar(uncertaintyHaloScale);
+      const hMat = haloMeshRef.current.material as THREE.MeshBasicMaterial;
+      hMat.opacity = Math.min(0.36, 0.14 + (uncertaintyScore ?? 0.3) * 0.22);
+    }
+
     if (slicePlaneRef.current) {
       if (previewUrl && showBrainShell) {
         const mat = slicePlaneRef.current.material as THREE.MeshBasicMaterial;
@@ -493,6 +563,7 @@ export function HolographicBrainCanvas({
         slicePlaneRef.current.visible = false;
       }
     }
+
     Object.entries(structureObjsRef.current).forEach(([id, obj]) => {
       obj.visible = visiblePartIds.includes(id);
     });
@@ -500,7 +571,23 @@ export function HolographicBrainCanvas({
       cameraRef.current.position.z = 3.8 / zoom;
     }
     recomputeLabelsRef.current();
-  }, [showBrainShell, showTumor, visiblePartIds, tumorXPct, tumorYPct, tumorAreaPct, previewUrl, zoom, isFullscreen]);
+  }, [
+    showBrainShell,
+    showTumor,
+    visiblePartIds,
+    tumorXPct,
+    tumorYPct,
+    tumorAreaPct,
+    uncertaintyHaloScale,
+    uncertaintyScore,
+    peelLevel,
+    clipEnabled,
+    clipAxis,
+    clipOffset,
+    previewUrl,
+    zoom,
+    isFullscreen,
+  ]);
 
   return (
     <div
@@ -548,11 +635,11 @@ export function HolographicBrainCanvas({
       <div className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1.5 text-[10px] text-slate-700 shadow-xs">
         <div className="flex items-center gap-1.5">
           <span className="size-2.5 rounded-xs bg-rose-600" />
-          <span>Tumor</span>
+          <span>Tumor Core</span>
         </div>
         <div className="mt-0.5 flex items-center gap-1.5">
           <span className="size-2.5 rounded-xs bg-amber-500" />
-          <span>Nearby / Potentially Affected</span>
+          <span>Uncertainty Halo / Nearby</span>
         </div>
         <div className="mt-0.5 flex items-center gap-1.5">
           <span className="size-2.5 rounded-xs bg-slate-500" />

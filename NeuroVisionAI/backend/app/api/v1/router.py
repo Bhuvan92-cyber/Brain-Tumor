@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -12,6 +13,10 @@ from app.services.excel_store import append_case_to_excel, sync_cases_to_excel
 from app.services.inference import (
     analyze_3d_nifti_case,
     analyze_uploaded_2d_case,
+    classify_input_confidence_tier,
+    compute_affected_structures,
+    compute_midline_shift_mm,
+    compute_uncertainty_metadata,
     load_model_and_card,
     split_montage_if_detected,
     stack_2d_slices_to_nifti,
@@ -19,10 +24,12 @@ from app.services.inference import (
 from app.schemas.case import (
     CaseResponse,
     DashboardSummaryResponse,
+    EvaluationSummaryResponse,
     HealthResponse,
     ModuleStatus,
     NeuroGuardAlert,
     ResearchStatusResponse,
+    StageLatencyStats,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["neurovision"])
@@ -45,7 +52,72 @@ def _detect_extension(filename: str) -> str | None:
     return None
 
 
+def _normalize_affected_list(raw_json: str | None, case: ResearchCase) -> list[dict]:
+    parsed: list[dict] = []
+    if raw_json:
+        try:
+            loaded = json.loads(raw_json)
+            if isinstance(loaded, list):
+                parsed = loaded
+        except Exception:
+            parsed = []
+    if not parsed and case.tumor_x_pct is not None:
+        parsed = compute_affected_structures(
+            case.tumor_x_pct, case.tumor_y_pct, case.tumor_z_pct, case.tumor_area_pct
+        )
+    normalized: list[dict] = []
+    for item in parsed:
+        dist = float(item.get("proximity_mm", item.get("distance_mm", 0.0)))
+        overlap = float(item.get("overlap_pct", 0.0))
+        status_label = item.get("proximity_status")
+        if not status_label:
+            if overlap > 0.0 or dist == 0.0:
+                status_label = "Direct Overlap"
+            elif dist < 15.0:
+                status_label = "Adjacent / Compression Risk"
+            else:
+                status_label = "Distant"
+        normalized.append(
+            {
+                "id": item.get("id", "unknown"),
+                "name": item.get("name", "Unknown Structure"),
+                "overlap_pct": overlap,
+                "proximity_mm": dist,
+                "distance_mm": dist,
+                "proximity_status": status_label,
+                "risk_level": item.get("risk_level", status_label),
+                "plain_note": item.get("plain_note", ""),
+            }
+        )
+    return normalized
+
+
 def _to_case_response(case: ResearchCase) -> CaseResponse:
+    midline = (
+        case.midline_shift_mm
+        if case.midline_shift_mm is not None
+        else compute_midline_shift_mm(case.tumor_x_pct, case.tumor_area_pct)
+    )
+    tier_info = classify_input_confidence_tier(case.input_dimension)
+    precision_decimals = int(tier_info["precision_decimals"])
+    u_score, halo_scale = (
+        (case.uncertainty_score, case.uncertainty_halo_scale)
+        if case.uncertainty_score is not None and case.uncertainty_halo_scale is not None
+        else compute_uncertainty_metadata(case.input_dimension, case.confidence, case.ood_score)
+    )
+    timings: dict[str, float] = {}
+    if case.stage_timings_json:
+        try:
+            loaded_t = json.loads(case.stage_timings_json)
+            if isinstance(loaded_t, dict):
+                timings = loaded_t
+        except Exception:
+            timings = {}
+
+    normalized_affected = _normalize_affected_list(case.affected_structures_json, case)
+    for item in normalized_affected:
+        item["overlap_pct"] = round(float(item["overlap_pct"]), precision_decimals)
+
     return CaseResponse(
         id=case.id,
         case_code=case.case_code,
@@ -70,7 +142,15 @@ def _to_case_response(case: ResearchCase) -> CaseResponse:
         tumor_y_pct=case.tumor_y_pct,
         tumor_z_pct=case.tumor_z_pct,
         tumor_area_pct=case.tumor_area_pct,
+        midline_shift_mm=midline,
+        confidence_tier=case.confidence_tier or tier_info["tier"],
+        confidence_tier_label=tier_info["label"],
+        precision_decimals=precision_decimals,
+        uncertainty_score=u_score,
+        uncertainty_halo_scale=halo_scale,
+        stage_timings_ms=timings,
         has_mask=case.has_mask,
+        affected_structures=normalized_affected,
         created_at=case.created_at,
         notice=case.analysis_notice or CASE_INTAKE_NOTICE,
     )
@@ -82,6 +162,61 @@ def health_check() -> HealthResponse:
         status="ok",
         app_name=settings.app_name,
         version=settings.app_version,
+        research_notice=RESEARCH_NOTICE,
+    )
+
+
+@router.get("/evaluation/summary", response_model=EvaluationSummaryResponse)
+def evaluation_summary(db: Session = Depends(get_db)) -> EvaluationSummaryResponse:
+    _, card = load_model_and_card()
+    metrics = card.get("metrics", {}) if card else {}
+    cases = db.query(ResearchCase).all()
+
+    tier_counts: dict[str, int] = {"high": 0, "medium": 0, "low": 0}
+    shifts: list[float] = []
+    uncertainties: list[float] = []
+    stage_samples: dict[str, list[float]] = {}
+
+    for c in cases:
+        tier = c.confidence_tier or classify_input_confidence_tier(c.input_dimension)["tier"]
+        tier_counts[tier] = tier_counts.get(tier, 0) + 1
+        if c.midline_shift_mm is not None:
+            shifts.append(float(c.midline_shift_mm))
+        if c.uncertainty_score is not None:
+            uncertainties.append(float(c.uncertainty_score))
+        if c.stage_timings_json:
+            try:
+                parsed = json.loads(c.stage_timings_json)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(v, (int, float)):
+                            stage_samples.setdefault(str(k), []).append(float(v))
+            except Exception:
+                pass
+
+    stage_latency = [
+        StageLatencyStats(
+            stage=stage,
+            samples=len(vals),
+            mean_ms=round(sum(vals) / len(vals), 2),
+            max_ms=round(max(vals), 2),
+        )
+        for stage, vals in sorted(stage_samples.items())
+    ]
+
+    return EvaluationSummaryResponse(
+        model_version=card.get("version", "sample-2d-v1.0") if card else "unloaded",
+        val_auc=metrics.get("val_auc"),
+        test_auc=metrics.get("test_auc"),
+        test_accuracy=metrics.get("test_accuracy"),
+        uncalibrated_ece=metrics.get("uncalibrated_ece"),
+        calibrated_ece=metrics.get("test_ece"),
+        temperature=metrics.get("temperature"),
+        total_cases=len(cases),
+        tier_counts=tier_counts,
+        mean_midline_shift_mm=round(sum(shifts) / len(shifts), 2) if shifts else None,
+        mean_uncertainty_score=round(sum(uncertainties) / len(uncertainties), 3) if uncertainties else None,
+        stage_latency=stage_latency,
         research_notice=RESEARCH_NOTICE,
     )
 
@@ -479,7 +614,13 @@ async def create_case(
         tumor_y_pct=analysis["tumor_y_pct"],
         tumor_z_pct=analysis.get("tumor_z_pct"),
         tumor_area_pct=analysis["tumor_area_pct"],
+        midline_shift_mm=analysis.get("midline_shift_mm"),
+        confidence_tier=analysis.get("confidence_tier"),
+        uncertainty_score=analysis.get("uncertainty_score"),
+        uncertainty_halo_scale=analysis.get("uncertainty_halo_scale"),
+        stage_timings_json=json.dumps(analysis.get("stage_timings_ms", {})),
         has_mask=analysis["has_mask"],
+        affected_structures_json=json.dumps(analysis.get("affected_structures", [])),
         analysis_notice=analysis["notice"],
         scan_blob=scan_blob,
         preview_blob=preview_blob,

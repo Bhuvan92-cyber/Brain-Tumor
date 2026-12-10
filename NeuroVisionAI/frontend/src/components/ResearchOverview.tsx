@@ -1,11 +1,74 @@
-import { Cloud, Cpu, Database, FlaskConical, ShieldAlert, Sparkles } from 'lucide-react';
-import type { ResearchStatusResponse } from '../api/client';
+import { useEffect, useMemo, useState } from 'react';
+import { BarChart3, Clock, Cloud, Cpu, Database, Download, FlaskConical, ShieldAlert, Sparkles } from 'lucide-react';
+import {
+  fetchEvaluationSummary,
+  type EvaluationSummaryResponse,
+  type ResearchStatusResponse,
+} from '../api/client';
 
 interface ResearchOverviewProps {
   researchStatus: ResearchStatusResponse | null;
 }
 
+interface StoredStudyTrial {
+  participant_id: string;
+  mode: 'A_2D' | 'B_3D';
+  task_accuracy: number | null;
+  response_time_ms: number;
+  self_reported_confidence: number;
+}
+
 export function ResearchOverview({ researchStatus }: ResearchOverviewProps) {
+  const [evalSummary, setEvalSummary] = useState<EvaluationSummaryResponse | null>(null);
+  const [studyTrials, setStudyTrials] = useState<StoredStudyTrial[]>([]);
+
+  useEffect(() => {
+    fetchEvaluationSummary()
+      .then(setEvalSummary)
+      .catch(() => {});
+    try {
+      const raw = localStorage.getItem('neurovision_study_trials_v1');
+      if (raw) setStudyTrials(JSON.parse(raw) as StoredStudyTrial[]);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const studyStats = useMemo(() => {
+    const calc = (mode: 'A_2D' | 'B_3D') => {
+      const sub = studyTrials.filter((t) => t.mode === mode);
+      if (sub.length === 0) return { count: 0, acc: null, rt: null, conf: null };
+      const accs = sub.map((t) => t.task_accuracy).filter((v): v is number => v != null);
+      return {
+        count: sub.length,
+        acc: accs.length ? Math.round((accs.reduce((a, b) => a + b, 0) / accs.length) * 100) : null,
+        rt: Math.round(sub.reduce((a, b) => a + b.response_time_ms, 0) / sub.length),
+        conf: Number(
+          (sub.reduce((a, b) => a + b.self_reported_confidence, 0) / sub.length).toFixed(2),
+        ),
+      };
+    };
+    return { modeA: calc('A_2D'), modeB: calc('B_3D') };
+  }, [studyTrials]);
+
+  const exportEvaluationReport = () => {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      evaluation_summary: evalSummary,
+      lay_user_study: {
+        total_trials: studyTrials.length,
+        summary: studyStats,
+        trials: studyTrials,
+      },
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'neurovision_thesis_evaluation.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const jobs = researchStatus?.active_training_jobs ?? [];
   const models = researchStatus?.model_registry ?? [];
   const auditMetrics = researchStatus?.audit_metrics ?? [];
@@ -275,6 +338,106 @@ export function ResearchOverview({ researchStatus }: ResearchOverviewProps) {
             </ul>
           )}
         </div>
+      </section>
+
+      {/* Thesis Evaluation & Benchmark Readiness */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div>
+            <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900">
+              <BarChart3 className="size-5 text-teal-700" />
+              Thesis Evaluation &amp; Benchmark Readiness
+            </h2>
+            <p className="text-xs text-slate-500">
+              Local CPU stage latencies, temperature-scaled ECE calibration, and Lay-User A/B study summary.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={exportEvaluationReport}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
+          >
+            <Download className="size-3.5" />
+            Export Thesis Evaluation (JSON)
+          </button>
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-4">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+            <p className="text-slate-500">ECE Calibration (Temp. Scaling)</p>
+            <p className="mt-1 font-mono text-sm font-bold text-teal-800">
+              {evalSummary?.uncalibrated_ece != null ? evalSummary.uncalibrated_ece.toFixed(4) : '—'} →{' '}
+              {evalSummary?.calibrated_ece != null ? evalSummary.calibrated_ece.toFixed(4) : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              T = {evalSummary?.temperature ?? '—'} · Test AUC {evalSummary?.test_auc?.toFixed(3) ?? '—'}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+            <p className="text-slate-500">Cases by Confidence Tier</p>
+            <p className="mt-1 font-mono text-sm font-bold text-slate-900">
+              H: {evalSummary?.tier_counts?.high ?? 0} · M: {evalSummary?.tier_counts?.medium ?? 0} · L:{' '}
+              {evalSummary?.tier_counts?.low ?? 0}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              Total persisted cases: {evalSummary?.total_cases ?? 0}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+            <p className="text-slate-500">Mean Midline Shift / Uncertainty</p>
+            <p className="mt-1 font-mono text-sm font-bold text-slate-900">
+              {evalSummary?.mean_midline_shift_mm != null
+                ? `${evalSummary.mean_midline_shift_mm.toFixed(2)} mm`
+                : '—'}{' '}
+              /{' '}
+              {evalSummary?.mean_uncertainty_score != null
+                ? `${Math.round(evalSummary.mean_uncertainty_score * 100)}%`
+                : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500">CPU proxy across processed scans</p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+            <p className="text-slate-500">Lay-User Study (A vs B)</p>
+            <p className="mt-1 font-mono text-xs font-bold text-slate-900">
+              A (2D): {studyStats.modeA.count} ({studyStats.modeA.acc ?? '—'}%)
+            </p>
+            <p className="font-mono text-xs font-bold text-teal-800">
+              B (3D): {studyStats.modeB.count} ({studyStats.modeB.acc ?? '—'}%)
+            </p>
+          </div>
+        </div>
+
+        {evalSummary && evalSummary.stage_latency.length > 0 && (
+          <div className="overflow-hidden rounded-lg border border-slate-200">
+            <div className="flex items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
+              <Clock className="size-3.5 text-teal-700" />
+              Local CPU Stage Latency Breakdown
+            </div>
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-100 bg-white text-[11px] text-slate-500">
+                <tr>
+                  <th className="px-3 py-2">Stage</th>
+                  <th className="px-3 py-2">Samples</th>
+                  <th className="px-3 py-2">Mean (ms)</th>
+                  <th className="px-3 py-2">Max (ms)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white font-mono">
+                {evalSummary.stage_latency.map((s) => (
+                  <tr key={s.stage}>
+                    <td className="px-3 py-2 font-sans font-medium text-slate-800">{s.stage}</td>
+                    <td className="px-3 py-2">{s.samples}</td>
+                    <td className="px-3 py-2 text-teal-800">{s.mean_ms.toFixed(2)}</td>
+                    <td className="px-3 py-2">{s.max_ms.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* System Architecture & Roadmap */}

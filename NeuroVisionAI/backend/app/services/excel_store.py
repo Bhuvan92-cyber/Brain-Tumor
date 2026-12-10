@@ -30,6 +30,7 @@ HEADERS = [
     "Tumor Centroid Y (%)",
     "Tumor Centroid Z (%)",
     "Tumor Area/Vol (%)",
+    "Midline Shift (mm)",
     "De-identified Confirmed",
     "Created At (UTC)",
 ]
@@ -58,6 +59,7 @@ def _case_to_row(case: ResearchCase) -> list:
         case.tumor_y_pct if case.tumor_y_pct is not None else "",
         case.tumor_z_pct if case.tumor_z_pct is not None else "",
         case.tumor_area_pct if case.tumor_area_pct is not None else "",
+        case.midline_shift_mm if case.midline_shift_mm is not None else "",
         "Yes" if case.deidentified_confirmed else "No",
         case.created_at.isoformat() if case.created_at else "",
     ]

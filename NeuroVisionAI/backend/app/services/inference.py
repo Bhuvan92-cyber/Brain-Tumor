@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -151,13 +152,233 @@ def _localize_lesion_2d(raw01: np.ndarray, mask_output_path: Path) -> dict[str, 
         "centroid_x_pct": cx_pct,
         "centroid_y_pct": cy_pct,
         "area_pct": area_pct,
+        "brain_interior": brain_interior,
+        "lesion_mask": lesion_mask,
     }
 
 
+def classify_input_confidence_tier(input_dimension: str) -> dict[str, Any]:
+    """Return explicit spatial confidence tier, label, and rounding precision for an input format."""
+    if input_dimension == "3D":
+        return {
+            "tier": "high",
+            "label": "Exact 3D Volume",
+            "precision_decimals": 1,
+            "base_uncertainty": 0.15,
+        }
+    if input_dimension == "3D-Stacked":
+        return {
+            "tier": "medium",
+            "label": "Stacked Montage (Approx.)",
+            "precision_decimals": 0,
+            "base_uncertainty": 0.42,
+        }
+    return {
+        "tier": "low",
+        "label": "Single 2D Slice (Low Depth Confidence)",
+        "precision_decimals": 0,
+        "base_uncertainty": 0.68,
+    }
+
+
+def compute_uncertainty_metadata(
+    input_dimension: str,
+    prob: float | None = None,
+    ood_score: float | None = None,
+) -> tuple[float, float]:
+    """Compute spatial/boundary uncertainty score (0-1) and 3D uncertainty halo scale."""
+    tier_info = classify_input_confidence_tier(input_dimension)
+    u = float(tier_info["base_uncertainty"])
+    if prob is not None:
+        # Entropy-like boundary ambiguity near 0.5
+        margin = abs(prob - 0.5) * 2.0
+        u = 0.65 * u + 0.35 * (1.0 - margin)
+    if ood_score is not None:
+        ood_penalty = min(0.35, max(0.0, (ood_score - 1.0) * 0.18))
+        u = min(1.0, u + ood_penalty)
+    u = round(min(1.0, max(0.05, u)), 3)
+    halo_scale = round(1.12 + u * 0.55, 2)
+    return u, halo_scale
+
+
+def _apply_temperature_scaling(prob: float, temperature: float) -> float:
+    p = min(max(prob, 1e-6), 1.0 - 1e-6)
+    logit = float(np.log(p / (1.0 - p)))
+    scaled = 1.0 / (1.0 + float(np.exp(-np.clip(logit / max(temperature, 1e-3), -30.0, 30.0))))
+    return float(scaled)
+
+
+def _downsample_bool(mask: np.ndarray, max_dim: int = 56) -> np.ndarray:
+    """Downsample 2D/3D boolean mask safely so CPU/RAM stay light during EDT."""
+    factors = [min(1.0, max_dim / max(s, 1)) for s in mask.shape]
+    if all(f >= 0.99 for f in factors):
+        return mask.astype(bool)
+    zoomed = ndimage.zoom(mask.astype(np.float32), factors, order=0)
+    return zoomed > 0.5
+
+
+def compute_midline_shift_mm(
+    x_pct: float | None,
+    area_pct: float | None,
+    brain_mask: np.ndarray | None = None,
+    lesion_mask: np.ndarray | None = None,
+) -> float | None:
+    """Compute a lightweight CPU Midline / Hemisphere Shift proxy (mm, 0-25 mm) via scipy.ndimage."""
+    if x_pct is None:
+        return None
+    # Standard adult brain width ~ 150 mm
+    brain_width_mm = 150.0
+    if brain_mask is not None and lesion_mask is not None and np.any(brain_mask) and np.any(lesion_mask):
+        bm = _downsample_bool(brain_mask, max_dim=64)
+        lm = _downsample_bool(lesion_mask, max_dim=64)
+        mid_x = bm.shape[1] / 2.0
+        # Center of mass of non-lesion brain tissue vs geometric midline
+        healthy = bm & (~lm)
+        if np.any(healthy):
+            com = ndimage.center_of_mass(healthy.astype(np.float32))
+            healthy_x = float(com[1])
+            tissue_shift_mm = abs(healthy_x - mid_x) / max(bm.shape[1], 1) * brain_width_mm
+        else:
+            tissue_shift_mm = 0.0
+        lesion_share = min(1.0, float(lm.sum()) / max(float(bm.sum()), 1.0))
+        lateral_offset = abs(x_pct - 50.0) / 50.0
+        mass_proxy_mm = lesion_share * 38.0 * (0.4 + 0.6 * lateral_offset)
+        shift_mm = min(25.0, round(0.55 * tissue_shift_mm + 0.45 * mass_proxy_mm, 1))
+        return shift_mm
+
+    # Fallback proxy for legacy rows without voxel masks
+    lesion_share = min(1.0, max(area_pct or 0.0, 0.0) / 100.0)
+    lateral_offset = abs(x_pct - 50.0) / 50.0
+    return min(25.0, round(lesion_share * 35.0 * (0.4 + 0.6 * lateral_offset), 1))
+
+
+def compute_affected_structures(
+    x_pct: float | None,
+    y_pct: float | None,
+    z_pct: float | None,
+    area_pct: float | None,
+    lesion_mask_3d: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Compute two-tier structure impact: Direct Overlap (%) and Proximity Distance (mm) via EDT."""
+    if x_pct is None or y_pct is None:
+        return []
+
+    z_eff = z_pct if z_pct is not None else 52.0
+    lesion_radius_mm = max(6.0, float(np.sqrt(max(area_pct or 1.0, 0.2) / 100.0)) * 55.0)
+    tx, ty, tz = x_pct * 1.5, y_pct * 1.8, z_eff * 1.4
+
+    # Canonical anatomical centers in mm-scaled brain coordinates + approximate structure radius (mm)
+    structures = [
+        (
+            "hippocampus",
+            "Thalamus & Hippocampus",
+            (40.0, 52.0, 48.0),
+            16.0,
+            "Involved in sensory relay and memory formation (geometric proximity estimate).",
+        ),
+        (
+            "ventricle",
+            "Hypothalamus",
+            (50.0, 48.0, 42.0),
+            11.0,
+            "Regulates temperature, sleep, and endocrine signaling.",
+        ),
+        (
+            "corpus_callosum",
+            "Corpus Callosum",
+            (50.0, 45.0, 62.0),
+            14.0,
+            "Connects left and right cerebral hemispheres.",
+        ),
+        (
+            "temporal_gyrus",
+            "Pituitary Gland",
+            (50.0, 38.0, 30.0),
+            7.0,
+            "Master endocrine gland located at the base of the brain.",
+        ),
+        (
+            "brainstem",
+            "Pons & Brainstem",
+            (50.0, 64.0, 25.0),
+            14.0,
+            "Relays vital motor, sensory, and autonomic pathways.",
+        ),
+    ]
+
+    # When a 3D lesion mask is present, compute exact voxel EDT on a downsampled 48^3 grid
+    use_edt = lesion_mask_3d is not None and lesion_mask_3d.ndim == 3 and np.any(lesion_mask_3d)
+    if use_edt:
+        lm_small = _downsample_bool(lesion_mask_3d, max_dim=48)
+        gh, gw, gd = lm_small.shape
+        spacing_mm = (180.0 / max(gh, 1), 150.0 / max(gw, 1), 140.0 / max(gd, 1))
+        dist_field = ndimage.distance_transform_edt(~lm_small, sampling=spacing_mm)
+        yy, xx, zz = np.ogrid[:gh, :gw, :gd]
+
+    results: list[dict[str, Any]] = []
+    for sid, name, (sx_pct, sy_pct, sz_pct), s_rad, note in structures:
+        if use_edt:
+            cx_g = (sx_pct / 100.0) * gw
+            cy_g = (sy_pct / 100.0) * gh
+            cz_g = (sz_pct / 100.0) * gd
+            struct_dist = np.sqrt(
+                ((xx - cx_g) * spacing_mm[1]) ** 2
+                + ((yy - cy_g) * spacing_mm[0]) ** 2
+                + ((zz - cz_g) * spacing_mm[2]) ** 2
+            )
+            struct_mask = struct_dist <= s_rad
+            struct_vox = int(struct_mask.sum())
+            inter_vox = int((lm_small & struct_mask).sum()) if struct_vox > 0 else 0
+            overlap_pct = round((inter_vox / max(struct_vox, 1)) * 100.0, 1) if inter_vox > 0 else 0.0
+            proximity_mm = (
+                0.0
+                if inter_vox > 0
+                else (round(float(dist_field[struct_mask].min()), 1) if struct_vox > 0 else 99.0)
+            )
+        else:
+            sx, sy, sz = sx_pct * 1.5, sy_pct * 1.8, sz_pct * 1.4
+            center_dist = float(np.sqrt((tx - sx) ** 2 + (ty - sy) ** 2 + (tz - sz) ** 2))
+            proximity_mm = max(0.0, round(center_dist - lesion_radius_mm - s_rad, 1))
+            if proximity_mm == 0.0:
+                penetration = max(0.0, (lesion_radius_mm + s_rad) - center_dist)
+                overlap_pct = round(min(100.0, (penetration / max(2.0 * s_rad, 1.0)) * 100.0), 1)
+            else:
+                overlap_pct = 0.0
+
+        if overlap_pct > 0.0 or proximity_mm == 0.0:
+            proximity_status = "Direct Overlap"
+            risk_level = "Directly Overlapping"
+        elif proximity_mm < 15.0:
+            proximity_status = "Adjacent / Compression Risk"
+            risk_level = "Nearby / At Risk (< 15 mm)"
+        else:
+            proximity_status = "Distant"
+            risk_level = "Distal / Unaffected"
+
+        results.append(
+            {
+                "id": sid,
+                "name": name,
+                "overlap_pct": overlap_pct,
+                "proximity_mm": proximity_mm,
+                "distance_mm": proximity_mm,
+                "proximity_status": proximity_status,
+                "risk_level": risk_level,
+                "plain_note": note,
+            }
+        )
+
+    results.sort(key=lambda r: (-r["overlap_pct"], r["proximity_mm"]))
+    return results
+
+
 def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]:
-    """Run trained 2D model + NeuroGuard OOD check + lesion localization on an uploaded 2D image."""
+    """Run calibrated 2D model + NeuroGuard OOD check + lesion localization on an uploaded 2D image."""
+    t_start = time.perf_counter()
     model, card = load_model_and_card()
+    tier_info = classify_input_confidence_tier("2D")
     if model is None or card is None:
+        u_score, halo_scale = compute_uncertainty_metadata("2D")
         return {
             "status": "intake_complete",
             "predicted_label": None,
@@ -165,14 +386,24 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
             "ood_score": None,
             "tumor_x_pct": None,
             "tumor_y_pct": None,
+            "tumor_z_pct": None,
             "tumor_area_pct": None,
+            "midline_shift_mm": None,
+            "confidence_tier": tier_info["tier"],
+            "uncertainty_score": u_score,
+            "uncertainty_halo_scale": halo_scale,
+            "stage_timings_ms": {"total_ms": round((time.perf_counter() - t_start) * 1000.0, 2)},
             "has_mask": False,
+            "affected_structures": [],
             "notice": "Model weights not found; case stored for preprocessing.",
         }
 
     try:
+        t0 = time.perf_counter()
         raw01, standardized = _preprocess_2d_image(image_path)
+        preprocess_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     except UnidentifiedImageError:
+        u_score, halo_scale = compute_uncertainty_metadata("2D")
         return {
             "status": "intake_complete",
             "predicted_label": None,
@@ -180,12 +411,24 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
             "ood_score": None,
             "tumor_x_pct": None,
             "tumor_y_pct": None,
+            "tumor_z_pct": None,
             "tumor_area_pct": None,
+            "midline_shift_mm": None,
+            "confidence_tier": tier_info["tier"],
+            "uncertainty_score": u_score,
+            "uncertainty_halo_scale": halo_scale,
+            "stage_timings_ms": {"total_ms": round((time.perf_counter() - t_start) * 1000.0, 2)},
             "has_mask": False,
+            "affected_structures": [],
             "notice": "Image could not be decoded for 2D inference; stored as raw intake.",
         }
+
+    t1 = time.perf_counter()
     feats = _extract_features(standardized).reshape(1, -1)
-    prob = float(model.predict_proba(feats)[0, 1])
+    raw_prob = float(model.predict_proba(feats)[0, 1])
+    temperature = float(card.get("metrics", {}).get("temperature", 1.0))
+    prob = _apply_temperature_scaling(raw_prob, temperature)
+    inference_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 
     # NeuroGuard OOD z-score distance against training distribution
     baseline = card.get("neuroguard_baseline", {})
@@ -193,6 +436,7 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
     f_std = np.array(baseline.get("feature_std", np.ones_like(feats[0])), dtype=np.float32)
     ood_score = round(float(np.mean(np.abs(feats[0] - f_mean) / np.maximum(f_std, 1e-5))), 3)
 
+    t2 = time.perf_counter()
     mask_path = Path(settings.storage_dir) / f"{case_code}_mask.png"
     loc = _localize_lesion_2d(raw01, mask_path) if prob >= 0.45 else {
         "detected": False,
@@ -200,6 +444,7 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
         "centroid_y_pct": None,
         "area_pct": 0.0,
     }
+    localization_ms = round((time.perf_counter() - t2) * 1000.0, 2)
 
     label = (
         "Tumor-like hyperintense region detected"
@@ -207,6 +452,20 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
         else "No dominant tumor-like pattern detected"
     )
     ood_flag = "High OOD shift — review required" if ood_score > 1.8 else "Within training distribution"
+
+    t3 = time.perf_counter()
+    affected = compute_affected_structures(
+        loc["centroid_x_pct"], loc["centroid_y_pct"], None, loc["area_pct"]
+    )
+    midline_shift = compute_midline_shift_mm(
+        loc["centroid_x_pct"],
+        loc["area_pct"],
+        brain_mask=loc.get("brain_interior"),
+        lesion_mask=loc.get("lesion_mask"),
+    )
+    edt_and_shift_ms = round((time.perf_counter() - t3) * 1000.0, 2)
+    u_score, halo_scale = compute_uncertainty_metadata("2D", prob=prob, ood_score=ood_score)
+    total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
     return {
         "status": "inference_complete" if ood_score <= 1.8 else "flagged_for_review",
@@ -217,10 +476,22 @@ def analyze_uploaded_2d_case(image_path: Path, case_code: str) -> dict[str, Any]
         "tumor_y_pct": loc["centroid_y_pct"],
         "tumor_z_pct": None,
         "tumor_area_pct": loc["area_pct"],
+        "midline_shift_mm": midline_shift,
+        "confidence_tier": tier_info["tier"],
+        "uncertainty_score": u_score,
+        "uncertainty_halo_scale": halo_scale,
+        "stage_timings_ms": {
+            "preprocess_ms": preprocess_ms,
+            "inference_ms": inference_ms,
+            "localization_ms": localization_ms,
+            "edt_and_shift_ms": edt_and_shift_ms,
+            "total_ms": total_ms,
+        },
         "has_mask": bool(loc["detected"] and mask_path.exists()),
+        "affected_structures": affected,
         "notice": (
-            f"2D research inference ({card.get('version', 'v1')}) · NeuroGuard: {ood_flag} "
-            f"(OOD={ood_score}). Approximate 2D-to-3D projection; upload 3D NIfTI for true 3D coordinates."
+            f"2D research inference ({card.get('version', 'v1')}, T={temperature}) · NeuroGuard: {ood_flag} "
+            f"(OOD={ood_score}). {tier_info['label']}."
         ),
     }
 
@@ -381,6 +652,17 @@ def analyze_3d_nifti_case(
             has_mask = True
 
     src_desc = "Stacked 2D-to-3D NIfTI" if is_stacked else "3D NIfTI"
+    dim_tag = "3D-Stacked" if is_stacked else "3D"
+    tier_info = classify_input_confidence_tier(dim_tag)
+    t_edt = time.perf_counter()
+    affected = compute_affected_structures(
+        cx_pct, cy_pct, cz_pct, vol_pct, lesion_mask_3d=best_mask_3d
+    )
+    midline_shift = compute_midline_shift_mm(
+        cx_pct, vol_pct, brain_mask=interior, lesion_mask=best_mask_3d
+    )
+    edt_ms = round((time.perf_counter() - t_edt) * 1000.0, 2)
+    u_score, halo_scale = compute_uncertainty_metadata(dim_tag)
     return {
         "status": "inference_complete" if cx_pct is not None else "intake_complete",
         "predicted_label": (
@@ -394,9 +676,15 @@ def analyze_3d_nifti_case(
         "tumor_y_pct": cy_pct,
         "tumor_z_pct": cz_pct,
         "tumor_area_pct": vol_pct,
+        "midline_shift_mm": midline_shift,
+        "confidence_tier": tier_info["tier"],
+        "uncertainty_score": u_score,
+        "uncertainty_halo_scale": halo_scale,
+        "stage_timings_ms": {"edt_and_shift_ms": edt_ms},
         "has_mask": has_mask,
+        "affected_structures": affected,
         "notice": (
-            f"{src_desc} volumetric analysis ({h}x{w}x{z_dim}). "
+            f"{src_desc} volumetric analysis ({h}x{w}x{z_dim}) · {tier_info['label']}. "
             "Supervised 3D BraTS SegResNet model pending Phase 3 cloud training."
         ),
     }

@@ -45,6 +45,7 @@ def test_root_health_and_dashboard_summary(tmp_path: Path) -> None:
         research = client.get("/api/v1/research/status")
         assert research.status_code == 200
         assert len(research.json()["model_registry"]) == 1
+        assert len(research.json()["calibration_bins"]) >= 1
 
 
 def test_create_case_nifti_and_nii_gz_and_fetch_detail(tmp_path: Path) -> None:
@@ -69,6 +70,9 @@ def test_create_case_nifti_and_nii_gz_and_fetch_detail(tmp_path: Path) -> None:
             assert created["status"] == "intake_complete"
             assert created["original_filename"] == fname
             assert created["input_dimension"] == "3D"
+            assert created["confidence_tier"] == "high"
+            assert created["confidence_tier_label"] == "Exact 3D Volume"
+            assert created["precision_decimals"] == 1
             assert created["file_size_bytes"] == len(b"fake-nifti-bytes")
 
         buf = io.BytesIO()
@@ -91,9 +95,15 @@ def test_create_case_nifti_and_nii_gz_and_fetch_detail(tmp_path: Path) -> None:
         assert img_resp.status_code == 201
         img_case = img_resp.json()
         assert img_case["input_dimension"] == "2D"
+        assert img_case["confidence_tier"] == "low"
+        assert img_case["precision_decimals"] == 0
+        assert img_case["uncertainty_score"] is not None
+        assert img_case["uncertainty_halo_scale"] >= 1.12
+        assert "total_ms" in img_case["stage_timings_ms"]
         assert img_case["predicted_label"] is not None
         if img_case["tumor_x_pct"] is not None:
             assert img_case["tumor_x_pct"] < 48.0  # strictly left hemisphere, no mirror leakage
+            assert len(img_case["affected_structures"]) == 5
         preview = client.get(f"/api/v1/cases/{img_case['id']}/preview")
         assert preview.status_code == 200
         assert preview.content == jpeg_bytes
@@ -122,6 +132,21 @@ def test_create_case_nifti_and_nii_gz_and_fetch_detail(tmp_path: Path) -> None:
         assert stack_resp.status_code == 201
         stacked = stack_resp.json()
         assert stacked["input_dimension"] == "3D-Stacked"
+        assert stacked["confidence_tier"] == "medium"
+        assert stacked["confidence_tier_label"] == "Stacked Montage (Approx.)"
+        assert stacked["precision_decimals"] == 0
+        assert "edt_and_shift_ms" in stacked["stage_timings_ms"]
+        assert len(stacked["affected_structures"]) == 5
+        assert stacked["midline_shift_mm"] is not None
+        assert 0.0 <= stacked["midline_shift_mm"] <= 25.0
+        for st in stacked["affected_structures"]:
+            assert "overlap_pct" in st
+            assert "proximity_mm" in st
+            assert st["proximity_status"] in {
+                "Direct Overlap",
+                "Adjacent / Compression Risk",
+                "Distant",
+            }
         stack_preview = client.get(f"/api/v1/cases/{stacked['id']}/preview")
         assert stack_preview.status_code == 200
 
@@ -231,3 +256,79 @@ def test_database_url_normalization() -> None:
 
     s3 = Settings(database_url="sqlite:///./neurovision.db")
     assert s3.normalized_database_url == "sqlite:///./neurovision.db"
+
+
+def test_legacy_null_row_backward_compatibility(tmp_path: Path) -> None:
+    from app.db.database import SessionLocal
+    from app.models.case import ResearchCase
+
+    _setup_test_env(tmp_path)
+    db = SessionLocal()
+    try:
+        legacy = ResearchCase(
+            case_code="NV-LEGACY01",
+            title="Legacy Row Without Proximity JSON",
+            patient_ref="SUBJ-OLD",
+            original_filename="old_scan.jpg",
+            stored_filename="NV-LEGACY01.jpg",
+            input_dimension="2D",
+            file_size_bytes=1024,
+            deidentified_confirmed=True,
+            status="inference_complete",
+            tumor_x_pct=38.0,
+            tumor_y_pct=45.0,
+            tumor_area_pct=4.5,
+            affected_structures_json=None,
+            midline_shift_mm=None,
+        )
+        db.add(legacy)
+        db.commit()
+        db.refresh(legacy)
+        legacy_id = legacy.id
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        resp = client.get(f"/api/v1/cases/{legacy_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["midline_shift_mm"] is not None
+        assert len(body["affected_structures"]) == 5
+        assert all("proximity_mm" in s and "proximity_status" in s for s in body["affected_structures"])
+
+
+def test_evaluation_summary_endpoint(tmp_path: Path) -> None:
+    from app.db.database import SessionLocal
+    from app.models.case import ResearchCase
+
+    _setup_test_env(tmp_path)
+    db = SessionLocal()
+    try:
+        db.add(
+            ResearchCase(
+                case_code="NV-EVAL-LEGACY",
+                title="Legacy Row for Evaluation Summary",
+                patient_ref="SUBJ-EVAL",
+                original_filename="eval_scan.jpg",
+                stored_filename="NV-EVAL-LEGACY.jpg",
+                input_dimension="2D",
+                file_size_bytes=512,
+                deidentified_confirmed=True,
+                status="inference_complete",
+                confidence_tier=None,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/evaluation/summary")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total_cases"] == 1
+        assert data["tier_counts"]["low"] == 1
+        assert "stage_latency" in data
+        assert data["uncalibrated_ece"] is not None
+        assert data["calibrated_ece"] is not None
+        assert data["calibrated_ece"] <= data["uncalibrated_ece"]

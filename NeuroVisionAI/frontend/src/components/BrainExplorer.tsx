@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Filter, Flame, Maximize2, Minimize2, Move3d, Tag, ZoomIn, ZoomOut } from 'lucide-react';
+import { Crosshair, Filter, Flame, Layers, Maximize2, Minimize2, Move3d, Scissors, Tag, ZoomIn, ZoomOut } from 'lucide-react';
 import { getCaseMaskUrl, getCasePreviewUrl, type ResearchCase } from '../api/client';
 import { HolographicBrainCanvas } from './HolographicBrainCanvas';
 
 interface BrainExplorerProps {
   mriCase: ResearchCase;
+  studyModeA?: boolean;
 }
 
 type FilterMode = 'tumor_only' | 'affected_parts' | 'custom_parts';
@@ -17,7 +18,7 @@ const ANATOMY_PARTS = [
   { id: 'brainstem', name: 'Brainstem', colorClass: 'bg-slate-500', badgeClass: 'border-slate-300 bg-slate-100 text-slate-900' },
 ];
 
-export function BrainExplorer({ mriCase }: BrainExplorerProps) {
+export function BrainExplorer({ mriCase, studyModeA = false }: BrainExplorerProps) {
   const [zoom, setZoom] = useState(1);
   const [filterMode, setFilterMode] = useState<FilterMode>('affected_parts');
   const [selectedPartIds, setSelectedPartIds] = useState<string[]>(
@@ -28,6 +29,19 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
   const [showLabels, setShowLabels] = useState(true);
   const [showMaskOverlay, setShowMaskOverlay] = useState(true);
   const [fullscreenTarget, setFullscreenTarget] = useState<'none' | '3d' | '2d'>('none');
+  const [peelLevel, setPeelLevel] = useState(0);
+  const [clipEnabled, setClipEnabled] = useState(false);
+  const [clipAxis, setClipAxis] = useState<'x' | 'y' | 'z'>('z');
+  const [clipOffset, setClipOffset] = useState(0);
+
+  const snapClipToTumor = () => {
+    const tx = (((mriCase.tumor_x_pct ?? 50) - 50) / 50) * 0.85;
+    const ty = -(((mriCase.tumor_y_pct ?? 50) - 50) / 50) * 0.72;
+    const tz = (((mriCase.tumor_z_pct ?? 50) - 50) / 50) * 0.9;
+    const raw = clipAxis === 'x' ? tx : clipAxis === 'y' ? ty : tz;
+    setClipEnabled(true);
+    setClipOffset(Number(Math.max(-1.1, Math.min(1.1, raw)).toFixed(2)));
+  };
 
   const applyFilterPreset = (mode: FilterMode) => {
     setFilterMode(mode);
@@ -62,6 +76,16 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
         : selectedPartIds;
 
   const is2DInput = mriCase.input_dimension === '2D';
+  const precision = mriCase.precision_decimals ?? (is2DInput ? 1 : 2);
+  const tierLabel =
+    mriCase.confidence_tier_label ??
+    (is2DInput ? 'Single 2D Slice (Low Depth Confidence)' : 'Exact 3D Volume');
+  const tierBadgeClass =
+    mriCase.confidence_tier === 'high'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+      : mriCase.confidence_tier === 'medium'
+        ? 'border-amber-200 bg-amber-50 text-amber-900'
+        : 'border-rose-200 bg-rose-50 text-rose-900';
   const previewUrl = getCasePreviewUrl(mriCase.id);
   const maskUrl = mriCase.has_mask ? getCaseMaskUrl(mriCase.id) : null;
 
@@ -69,16 +93,26 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
     <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
         <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <Move3d className="size-4 text-teal-700" />
-            Live 3D Anatomical Cutaway &amp; Tumor Explorer
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <Move3d className="size-4 text-teal-700" />
+              {studyModeA
+                ? '2D Scan & Segmentation View (Study Mode A)'
+                : 'Live 3D Anatomical Cutaway & Tumor Explorer'}
+            </h3>
+            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${tierBadgeClass}`}>
+              {tierLabel}
+            </span>
+          </div>
           <p className="text-[11px] text-slate-500">
-            Mouse drag to rotate · Zoom buttons · Fullscreen enlarge / minimize per output
+            {studyModeA
+              ? 'Study Mode A restricts view to 2D scan + overlay for A/B comprehension evaluation'
+              : 'Mouse drag to rotate · Layer peel & tumor-locked clipping · Fullscreen per output'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        {!studyModeA && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <button
             type="button"
             onClick={() => applyFilterPreset('tumor_only')}
@@ -113,9 +147,11 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
             3. Select Parts ({selectedPartIds.length}/{ANATOMY_PARTS.length})
           </button>
         </div>
+        )}
       </div>
 
       {/* Multi-Select Anatomical Part Filter Bar */}
+      {!studyModeA && (
       <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="flex items-center gap-1.5 font-semibold text-slate-700">
@@ -170,10 +206,12 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
           })}
         </div>
       </div>
+      )}
 
       {/* Side-by-side: Live 3D Anatomical Brain + Real 2D Slice & Segmentation Mask */}
-      <div className={`mt-3 grid gap-3 ${previewUrl ? 'md:grid-cols-[1.35fr_1fr]' : ''}`}>
+      <div className={`mt-3 grid gap-3 ${!studyModeA && previewUrl ? 'md:grid-cols-[1.35fr_1fr]' : ''}`}>
         {/* 3D Output Container (supports Fullscreen / Minimize) */}
+        {!studyModeA && (
         <div
           className={
             fullscreenTarget === '3d'
@@ -189,6 +227,12 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
             tumorXPct={mriCase.tumor_x_pct ?? null}
             tumorYPct={mriCase.tumor_y_pct ?? null}
             tumorAreaPct={mriCase.tumor_area_pct ?? null}
+            uncertaintyHaloScale={mriCase.uncertainty_halo_scale ?? 1.25}
+            uncertaintyScore={mriCase.uncertainty_score ?? null}
+            peelLevel={peelLevel}
+            clipEnabled={clipEnabled}
+            clipAxis={clipAxis}
+            clipOffset={clipOffset}
             previewUrl={previewUrl}
             zoom={zoom}
             isFullscreen={fullscreenTarget === '3d'}
@@ -229,13 +273,14 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
           <span
             className="pointer-events-none absolute rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-medium text-slate-700 shadow-xs ring-1 ring-slate-200"
             style={fullscreenTarget === '3d' ? { top: '1.5rem', left: '1.5rem' } : { top: '0.625rem', left: '0.625rem' }}
-            title="Approximate 2D-to-3D reference projection (upload 3D NIfTI for true 3D coordinates)"
+            title="Spatial confidence tier & zoom"
           >
             {is2DInput
               ? `2D-to-3D Approx. · ${zoom.toFixed(2)}x`
               : `3D Volumetric (${mriCase.input_dimension}) · ${zoom.toFixed(2)}x`}
           </span>
         </div>
+        )}
 
         {/* 2D Output Container (supports Fullscreen / Minimize) */}
         {previewUrl && (
@@ -273,7 +318,7 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
             </button>
             <span className="pointer-events-none absolute bottom-2.5 left-2.5 rounded-full bg-slate-900/85 px-2.5 py-0.5 text-[10px] text-slate-200 ring-1 ring-slate-700">
               {maskUrl
-                ? `Detected lesion (${mriCase.tumor_area_pct ?? 0}% of interior)`
+                ? `Detected lesion (${(mriCase.tumor_area_pct ?? 0).toFixed(precision)}% of interior)`
                 : 'Uploaded 2D Scan'}
             </span>
           </div>
@@ -282,40 +327,44 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
 
       {/* Layer Toggles */}
       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-        <button
-          type="button"
-          onClick={() => setShowTumor((v) => !v)}
-          className={`rounded-md border px-2.5 py-1 font-medium ${
-            showTumor
-              ? 'border-rose-300 bg-rose-50 text-rose-900'
-              : 'border-slate-200 bg-white text-slate-600'
-          }`}
-        >
-          {showTumor ? 'Tumor: Shown' : 'Tumor: Hidden'}
-        </button>
-        <button
-          type="button"
-          onClick={() => setShowBrainShell((v) => !v)}
-          className={`rounded-md border px-2.5 py-1 font-medium ${
-            showBrainShell
-              ? 'border-teal-300 bg-sky-50 text-teal-900'
-              : 'border-slate-200 bg-white text-slate-600'
-          }`}
-        >
-          {showBrainShell ? 'Brain Mesh: Shown' : 'Brain Mesh: Hidden'}
-        </button>
-        <button
-          type="button"
-          onClick={() => setShowLabels((v) => !v)}
-          className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium ${
-            showLabels
-              ? 'border-slate-300 bg-slate-100 text-slate-900'
-              : 'border-slate-200 bg-white text-slate-600'
-          }`}
-        >
-          <Tag className="size-3.5" />
-          {showLabels ? 'Labels: Shown' : 'Labels: Hidden'}
-        </button>
+        {!studyModeA && (
+          <>
+            <button
+              type="button"
+              onClick={() => setShowTumor((v) => !v)}
+              className={`rounded-md border px-2.5 py-1 font-medium ${
+                showTumor
+                  ? 'border-rose-300 bg-rose-50 text-rose-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              {showTumor ? 'Tumor: Shown' : 'Tumor: Hidden'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBrainShell((v) => !v)}
+              className={`rounded-md border px-2.5 py-1 font-medium ${
+                showBrainShell
+                  ? 'border-teal-300 bg-sky-50 text-teal-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              {showBrainShell ? 'Brain Mesh: Shown' : 'Brain Mesh: Hidden'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLabels((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-medium ${
+                showLabels
+                  ? 'border-slate-300 bg-slate-100 text-slate-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              <Tag className="size-3.5" />
+              {showLabels ? 'Labels: Shown' : 'Labels: Hidden'}
+            </button>
+          </>
+        )}
         {maskUrl && (
           <button
             type="button"
@@ -331,6 +380,94 @@ export function BrainExplorer({ mriCase }: BrainExplorerProps) {
           </button>
         )}
       </div>
+
+      {/* Layer Peeling & Tumor-Locked Cross-Section Clipping */}
+      {!studyModeA && (
+        <div className="mt-3 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 md:grid-cols-2">
+          <div>
+            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+              <span className="flex items-center gap-1.5">
+                <Layers className="size-3.5 text-teal-700" />
+                Layer Peeling
+              </span>
+              <span className="font-mono text-teal-800">{peelLevel}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={peelLevel}
+              onChange={(e) => setPeelLevel(Number(e.target.value))}
+              className="mt-1.5 w-full accent-teal-700"
+              aria-label="Layer peeling percentage"
+            />
+            <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
+              <span>Outer Cortex</span>
+              <span>Subcortical</span>
+              <span>Lesion + Halo</span>
+            </div>
+          </div>
+
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setClipEnabled((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                  clipEnabled
+                    ? 'border-teal-400 bg-teal-700 text-white'
+                    : 'border-slate-300 bg-white text-slate-700'
+                }`}
+              >
+                <Scissors className="size-3" />
+                {clipEnabled ? 'Clip Plane: On' : 'Clip Plane: Off'}
+              </button>
+              <div className="flex items-center gap-1">
+                {(['x', 'y', 'z'] as const).map((ax) => (
+                  <button
+                    key={ax}
+                    type="button"
+                    onClick={() => setClipAxis(ax)}
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                      clipAxis === ax
+                        ? 'bg-slate-800 text-white'
+                        : 'bg-white text-slate-600 ring-1 ring-slate-200'
+                    }`}
+                  >
+                    {ax}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={snapClipToTumor}
+                  className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 ring-1 ring-rose-200 hover:bg-rose-100"
+                  title="Snap clipping plane to lesion center"
+                >
+                  <Crosshair className="size-3" />
+                  Snap to Tumor
+                </button>
+              </div>
+            </div>
+            <div className="mt-1.5 flex items-center gap-2">
+              <input
+                type="range"
+                min={-1.1}
+                max={1.1}
+                step={0.05}
+                value={clipOffset}
+                disabled={!clipEnabled}
+                onChange={(e) => setClipOffset(Number(e.target.value))}
+                className="w-full accent-teal-700 disabled:opacity-45"
+                aria-label="Clipping plane offset"
+              />
+              <span className="w-10 text-right font-mono text-[10px] text-slate-600">
+                {clipOffset.toFixed(2)}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

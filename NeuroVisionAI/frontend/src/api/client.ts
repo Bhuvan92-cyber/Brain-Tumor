@@ -74,6 +74,17 @@ export interface ResearchStatusResponse {
   research_notice: string;
 }
 
+export interface AffectedStructure {
+  id: string;
+  name: string;
+  overlap_pct: number;
+  proximity_mm: number;
+  distance_mm: number;
+  proximity_status: string;
+  risk_level: string;
+  plain_note: string;
+}
+
 export interface ResearchCase {
   id: number;
   case_code: string;
@@ -98,7 +109,15 @@ export interface ResearchCase {
   tumor_y_pct?: number | null;
   tumor_z_pct?: number | null;
   tumor_area_pct?: number | null;
+  midline_shift_mm?: number | null;
+  confidence_tier?: string;
+  confidence_tier_label?: string;
+  precision_decimals?: number;
+  uncertainty_score?: number | null;
+  uncertainty_halo_scale?: number;
+  stage_timings_ms?: Record<string, number>;
   has_mask?: boolean;
+  affected_structures?: AffectedStructure[];
   created_at: string;
   notice: string;
 }
@@ -155,4 +174,33 @@ export function getCaseMaskUrl(caseId: number): string {
 
 export function getExcelExportUrl(): string {
   return `${API_BASE}/api/v1/cases/export/excel`;
+}
+
+export interface StageLatencyStats {
+  stage: string;
+  samples: number;
+  mean_ms: number;
+  max_ms: number;
+}
+
+export interface EvaluationSummaryResponse {
+  model_version: string;
+  val_auc: number | null;
+  test_auc: number | null;
+  test_accuracy: number | null;
+  uncalibrated_ece: number | null;
+  calibrated_ece: number | null;
+  temperature: number | null;
+  total_cases: number;
+  tier_counts: Record<string, number>;
+  mean_midline_shift_mm: number | null;
+  mean_uncertainty_score: number | null;
+  stage_latency: StageLatencyStats[];
+  research_notice: string;
+}
+
+export async function fetchEvaluationSummary(): Promise<EvaluationSummaryResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/evaluation/summary`);
+  if (!res.ok) throw new Error(`Evaluation summary fetch failed: ${res.status}`);
+  return res.json() as Promise<EvaluationSummaryResponse>;
 }

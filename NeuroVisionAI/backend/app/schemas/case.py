@@ -46,6 +46,17 @@ class ResearchStatusResponse(BaseModel):
     research_notice: str
 
 
+class AffectedStructure(BaseModel):
+    id: str
+    name: str
+    overlap_pct: float
+    proximity_mm: float
+    distance_mm: float
+    proximity_status: str
+    risk_level: str
+    plain_note: str
+
+
 class CaseResponse(BaseModel):
     id: int
     case_code: str
@@ -70,8 +81,39 @@ class CaseResponse(BaseModel):
     tumor_y_pct: float | None = None
     tumor_z_pct: float | None = None
     tumor_area_pct: float | None = None
+    midline_shift_mm: float | None = None
+    confidence_tier: str = "low"
+    confidence_tier_label: str = "Single 2D Slice (Low Depth Confidence)"
+    precision_decimals: int = 0
+    uncertainty_score: float | None = None
+    uncertainty_halo_scale: float = 1.35
+    stage_timings_ms: dict[str, float] = {}
     has_mask: bool = False
+    affected_structures: list[AffectedStructure] = []
     created_at: datetime
     notice: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StageLatencyStats(BaseModel):
+    stage: str
+    samples: int
+    mean_ms: float
+    max_ms: float
+
+
+class EvaluationSummaryResponse(BaseModel):
+    model_version: str
+    val_auc: float | None = None
+    test_auc: float | None = None
+    test_accuracy: float | None = None
+    uncalibrated_ece: float | None = None
+    calibrated_ece: float | None = None
+    temperature: float | None = None
+    total_cases: int
+    tier_counts: dict[str, int]
+    mean_midline_shift_mm: float | None = None
+    mean_uncertainty_score: float | None = None
+    stage_latency: list[StageLatencyStats]
+    research_notice: str

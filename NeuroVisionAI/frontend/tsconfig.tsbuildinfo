@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/api/client.ts","./src/components/brainexplorer.tsx","./src/components/caseintake.tsx","./src/components/caselibrary.tsx","./src/components/caseviewer.tsx","./src/components/holographicbraincanvas.tsx","./src/components/navbar.tsx","./src/components/researchoverview.tsx"],"version":"5.9.3"}
